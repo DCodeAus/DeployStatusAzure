@@ -1,0 +1,108 @@
+# OPTIONAL job template for building NEW pipelines: download an EAR from Nexus,
+# scp it to every box in one environment, optionally restart the JVM, then
+# record it on the status page (via record-deploy.yml).
+#
+# If you already have deploy pipelines, you don't need this: just add
+# record-deploy.yml to them (README section 4).
+#
+# Needs (README section 6):
+#   - a self-hosted Linux agent pool that can ssh to the WebSphere boxes
+#   - secure file with the ssh private key for the WAS user (sshKeySecureFile)
+#   - variable group "deploy-secrets" with: nexusUser, nexusPassword, wasKnownHosts
+
+parameters:
+  - name: environment        # Azure DevOps environment AND the name on the status page, e.g. PRE-PROD
+    type: string
+  - name: app                # e.g. shop
+    type: string
+  - name: version            # the Nexus version: 118, 1.4.2-b118, release2026 ...
+    type: string
+  - name: targets            # one entry per box: { line: line1, host: app01.example.com }
+    type: object
+  - name: deployDir          # monitored directory on the boxes (Liberty dropins/ or tWAS monitoredDeployableApps/...)
+    type: string
+  - name: earUrl             # where to download the EAR; {app} and {version} are substituted
+    type: string
+  - name: sshUser
+    type: string
+    default: wasadmin
+  - name: sshKeySecureFile
+    type: string
+    default: was_deploy_key
+  - name: restartCommand     # run on each box after the copy, e.g. "sudo systemctl restart was-shop". Empty for Liberty hot deploy.
+    type: string
+    default: ''
+  - name: healthUrl          # optional; {host} is substituted. Empty = no health check.
+    type: string
+    default: ''
+  - name: healthArgs         # extra deploy-status.sh flags, e.g. --expect UP --insecure
+    type: string
+    default: ''
+  - name: failOnUnhealthy
+    type: boolean
+    default: false
+  - name: repository         # alias of the deploy-status repo in resources.repositories
+    type: string
+    default: deploystatus
+  - name: pool               # self-hosted agent pool that can reach the boxes
+    type: string
+    default: my-linux-pool
+
+jobs:
+  - deployment: deploy
+    displayName: Deploy ${{ parameters.app }} ${{ parameters.version }} to ${{ parameters.environment }}
+    environment: ${{ parameters.environment }}
+    pool:
+      name: ${{ parameters.pool }}
+    variables:
+      - group: deploy-secrets
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - task: InstallSSHKey@0
+              displayName: Install ssh key for the WAS boxes
+              inputs:
+                knownHostsEntry: $(wasKnownHosts)
+                sshKeySecureFile: ${{ parameters.sshKeySecureFile }}
+
+            - bash: |
+                set -euo pipefail
+                url="${EAR_URL//\{app\}/$APP}"; url="${url//\{version\}/$VERSION}"
+                echo "Downloading $url"
+                curl -fsSL -u "$NEXUS_USER:$NEXUS_PASSWORD" -o "$(Pipeline.Workspace)/app.ear" "$url"
+              displayName: Download EAR from Nexus
+              env:
+                EAR_URL: ${{ parameters.earUrl }}
+                APP: ${{ parameters.app }}
+                VERSION: ${{ parameters.version }}
+                NEXUS_USER: $(nexusUser)
+                NEXUS_PASSWORD: $(nexusPassword)
+
+            - ${{ each t in parameters.targets }}:
+              - bash: scp -o BatchMode=yes "$(Pipeline.Workspace)/app.ear" "$SSH_USER@$HOST:$DEPLOY_DIR/$APP.ear"
+                displayName: Copy EAR to ${{ t.host }}
+                env:
+                  SSH_USER: ${{ parameters.sshUser }}
+                  HOST: ${{ t.host }}
+                  DEPLOY_DIR: ${{ parameters.deployDir }}
+                  APP: ${{ parameters.app }}
+
+              - ${{ if ne(parameters.restartCommand, '') }}:
+                - bash: ssh -o BatchMode=yes "$SSH_USER@$HOST" "$RESTART_COMMAND"
+                  displayName: Restart on ${{ t.host }}
+                  env:
+                    SSH_USER: ${{ parameters.sshUser }}
+                    HOST: ${{ t.host }}
+                    RESTART_COMMAND: ${{ parameters.restartCommand }}
+
+            - template: record-deploy.yml
+              parameters:
+                app: ${{ parameters.app }}
+                version: ${{ parameters.version }}
+                environment: ${{ parameters.environment }}
+                targets: ${{ parameters.targets }}
+                healthUrl: ${{ parameters.healthUrl }}
+                healthArgs: ${{ parameters.healthArgs }}
+                failOnUnhealthy: ${{ parameters.failOnUnhealthy }}
+                repository: ${{ parameters.repository }}

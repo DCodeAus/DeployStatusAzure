@@ -1,0 +1,26 @@
+# Scheduled pipeline for the "everything in your own repo" setup (README section 6B):
+# re-run every stored health check and refresh DEPLOYMENTS.md on the deploy-status branch.
+#
+# Put this file in YOUR pipeline repo (next to scripts/), then
+# Pipelines -> New pipeline -> your repo -> Existing YAML file -> this file.
+
+trigger: none
+pr: none
+
+schedules:
+  - cron: "0 * * * *"              # every hour (UTC)                       <--
+    displayName: Hourly health recheck
+    branches:
+      include: [ main ]            # the branch this YAML file lives on     <--
+    always: true
+
+pool:
+  name: my-linux-pool               # self-hosted pool that can reach the boxes   <--
+
+steps:
+  - checkout: self
+    persistCredentials: true       # lets the script push to the deploy-status branch
+    fetchDepth: 1
+
+  - bash: scripts/record-deploy.sh render --recheck --health-timeout 20
+    displayName: Recheck health and update status page

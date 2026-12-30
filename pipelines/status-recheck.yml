@@ -1,0 +1,41 @@
+# Scheduled pipeline: re-run every stored health check and refresh DEPLOYMENTS.md,
+# so the page shows whether apps are up NOW, not just when they were deployed.
+#
+# Lives in the deploy-status repo itself: create a pipeline from this file
+# (Pipelines -> New pipeline -> deploy-status -> Existing YAML file).
+
+trigger: none
+pr: none
+
+schedules:
+  - cron: "0 * * * *"              # every hour (UTC)                       <--
+    displayName: Hourly health recheck
+    branches:
+      include: [ main ]
+    always: true                   # run even though the code hasn't changed
+
+pool:
+  name: my-linux-pool               # self-hosted pool that can reach the boxes   <--
+
+# Only needed if some apps use --health-via-ssh: uncomment these and the task below.
+# variables:
+#   - group: deploy-secrets        # wasKnownHosts
+
+steps:
+  - checkout: self                 # this IS the deploy-status repo
+    path: deploy-status
+    persistCredentials: true       # lets the script push the refreshed page
+    fetchDepth: 1
+
+  # - task: InstallSSHKey@0
+  #   displayName: Install ssh key for the WAS boxes
+  #   inputs:
+  #     knownHostsEntry: $(wasKnownHosts)
+  #     sshKeySecureFile: was_deploy_key
+
+  - bash: |
+      set -euo pipefail
+      script="$(Agent.TempDirectory)/deploy-status.sh"
+      cp "$(Pipeline.Workspace)/deploy-status/deploy-status.sh" "$script"
+      bash "$script" render --dir "$(Pipeline.Workspace)/deploy-status" --git --recheck --health-timeout 20
+    displayName: Recheck health and update status page

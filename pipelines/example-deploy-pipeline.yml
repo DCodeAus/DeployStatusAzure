@@ -1,0 +1,73 @@
+# OPTIONAL example of a NEW pipeline built from templates/deploy-ear.yml:
+# DEV -> PRE-PROD (2 lines) -> PROD (2 lines, traditional WAS with systemd restart).
+# Lives in your app's pipeline repo. Change the values marked  <-- .
+#
+# Already have deploy pipelines? You don't need this file: add
+# templates/record-deploy.yml to them instead (README section 4).
+
+trigger: none                              # run manually, choosing the version
+
+parameters:
+  - name: version
+    displayName: EAR version in Nexus (e.g. 118, 1.4.2-b118, release2026)
+    type: string
+
+resources:
+  repositories:
+    - repository: deploystatus
+      type: git
+      name: YourProject/deploy-status                                     # <-- Project/Repo
+
+variables:
+  app: shop                                                            # <--
+  earUrl: https://nexus.example.com/repository/releases/com/example/{app}/{version}/{app}-{version}.ear   # <--
+
+stages:
+  - stage: DEV
+    jobs:
+      - template: templates/deploy-ear.yml@deploystatus
+        parameters:
+          environment: DEV
+          app: ${{ variables.app }}
+          version: ${{ parameters.version }}
+          earUrl: ${{ variables.earUrl }}
+          deployDir: /opt/IBM/WebSphere/Liberty/usr/servers/defaultServer/dropins                   # <--
+          targets:
+            - { host: dev01.example.com }                                     # <-- single box, no line
+          healthUrl: https://{host}:9443/shop/health                   # <-- or remove
+          healthArgs: --expect UP --insecure --health-delay 15
+
+  - stage: PRE_PROD
+    dependsOn: DEV
+    jobs:
+      - template: templates/deploy-ear.yml@deploystatus
+        parameters:
+          environment: PRE-PROD
+          app: ${{ variables.app }}
+          version: ${{ parameters.version }}
+          earUrl: ${{ variables.earUrl }}
+          deployDir: /opt/IBM/WebSphere/Liberty/usr/servers/defaultServer/dropins
+          targets:
+            - { line: line1, host: app01.example.com }
+            - { line: line2, host: app02.example.com }
+          healthUrl: https://{host}:9443/shop/health
+          healthArgs: --expect UP --insecure --health-delay 15
+
+  # PROD on traditional WebSphere: monitored directory + systemd restart, health check must show the new version
+  - stage: PROD
+    dependsOn: PRE_PROD
+    jobs:
+      - template: templates/deploy-ear.yml@deploystatus
+        parameters:
+          environment: PROD
+          app: ${{ variables.app }}
+          version: ${{ parameters.version }}
+          earUrl: ${{ variables.earUrl }}
+          deployDir: /opt/IBM/WebSphere/AppServer/profiles/AppSrv01/monitoredDeployableApps/servers/server1
+          restartCommand: sudo systemctl restart was-server1             # <--
+          targets:
+            - { line: line1, host: prod01.example.com }
+            - { line: line2, host: prod02.example.com }
+          healthUrl: https://{host}:9443/shop/status
+          healthArgs: --expect ${{ parameters.version }} --insecure --health-timeout 300
+          failOnUnhealthy: true

@@ -1,0 +1,128 @@
+# Steps template: record a deploy on the status page (DEPLOYMENTS.md).
+#
+# Add it to any Azure YAML pipeline AFTER your deploy / post-release (restart) steps:
+#
+#   resources:
+#     repositories:
+#       - repository: deploystatus
+#         type: git
+#         name: YourProject/deploy-status
+#
+#   steps:
+#     - checkout: self            # only if the job uses files from its own repo
+#       path: s                   # keeps your repo where it was
+#     # ... your existing deploy + post-release.sh (systemd restart) steps ...
+#     - template: templates/record-deploy.yml@deploystatus
+#       parameters:
+#         app: shop
+#         version: $(earVersion)
+#         environment: PRE-PROD
+#         targets:
+#           - { line: line1, host: app01.example.com }
+#           - { line: line2, host: app02.example.com }
+#
+# Every step only runs if the earlier steps succeeded, and never fails the
+# pipeline (unless failOnUnhealthy: true). Full reference: README section 5.
+
+parameters:
+  - name: app                # application name shown on the page, e.g. shop
+    type: string
+  - name: version            # what was deployed: 118, 1.4.2-b118, release2026 ... (a $(variable) is fine)
+    type: string
+  - name: environment        # e.g. DEV, PRE-PROD, PROD
+    type: string
+  - name: targets            # one entry per box: { line: line1, host: app01.example.com }   (line may be omitted)
+    type: object
+  - name: healthUrl          # optional; {host} is replaced per box. Empty = no health check (shown as n/a)
+    type: string
+    default: ''
+  - name: healthArgs         # extra deploy-status.sh flags, e.g. --expect UP --insecure  ({host} replaced too)
+    type: string
+    default: ''
+  - name: failOnUnhealthy    # true = a DOWN health check fails the pipeline (--strict)
+    type: boolean
+    default: false
+  - name: getStatusRepo      # how to get the status repo onto the agent:
+    type: string             #   checkout = checkout step (works with every org setting; see README gotcha)
+    default: checkout        #   clone    = git clone with the job token (no checkout step added)
+    values:                  #   none     = already fetched earlier in this job (2nd app in the same job)
+      - checkout
+      - clone
+      - none
+  - name: repository         # checkout mode: the alias from resources.repositories
+    type: string
+    default: deploystatus
+  - name: repositoryName     # clone mode: repo name in this project
+    type: string
+    default: deploy-status
+  - name: timeoutInMinutes   # per box; hard cap so the status page can never hold up a release
+    type: number
+    default: 10
+
+steps:
+  - ${{ if eq(parameters.getStatusRepo, 'checkout') }}:
+    - checkout: ${{ parameters.repository }}
+      path: deploy-status
+      persistCredentials: true      # lets deploy-status.sh push the updated page
+      fetchDepth: 1
+      displayName: 'Status page: get ${{ parameters.repository }}'
+      condition: succeeded()
+      continueOnError: true
+
+  - ${{ if eq(parameters.getStatusRepo, 'clone') }}:
+    - bash: |
+        set -euo pipefail
+        dest="$(Pipeline.Workspace)/deploy-status"
+        url="${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECT// /%20}/_git/$REPO_NAME"
+        rm -rf "$dest"
+        git clone -q --depth 1 -c http.extraheader="AUTHORIZATION: bearer $SYSTEM_ACCESSTOKEN" "$url" "$dest"
+      displayName: 'Status page: get ${{ parameters.repositoryName }}'
+      condition: succeeded()
+      continueOnError: true
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        REPO_NAME: ${{ parameters.repositoryName }}
+
+  - ${{ each t in parameters.targets }}:
+    - bash: |
+        set -euo pipefail
+        status="$(Pipeline.Workspace)/deploy-status"
+        # run a copy: the script resets the status repo (which contains it) while running
+        script="$(Agent.TempDirectory)/deploy-status.sh"
+        if ! cp "$status/deploy-status.sh" "$script" 2>/dev/null; then
+          echo "##vso[task.logissue type=warning]Status page not updated for $HOST - status repo not available (see 'get' step)"
+          [ "$STRICT" = True ] && exit 1
+          exit 0
+        fi
+
+        args=(record --dir "$status" --git
+              --app "$APP" --build "$VERSION" --env "$ENV_NAME" --host "$HOST")
+        [ -n "$LINE" ] && args+=(--line "$LINE")
+        if [ -n "$HEALTH_URL" ]; then
+          args+=(--health-url "${HEALTH_URL//\{host\}/$HOST}")
+          extra="${HEALTH_ARGS//\{host\}/$HOST}"
+          # shellcheck disable=SC2206  # word-split the extra flags on purpose
+          [ -n "$extra" ] && args+=($extra)
+        fi
+        [ "$STRICT" = True ] && args+=(--strict)
+
+        if [ "$STRICT" = True ]; then
+          bash "$script" "${args[@]}"
+        else
+          # stay green: turn any failure into a warning in the run summary
+          bash "$script" "${args[@]}" \
+            || echo "##vso[task.logissue type=warning]Status page not updated for $HOST - see log above"
+        fi
+      displayName: 'Status page: record ${{ parameters.app }} on ${{ t.host }}'
+      condition: succeeded()
+      continueOnError: ${{ not(parameters.failOnUnhealthy) }}   # safety net, e.g. timeout
+      timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+      env:
+        APP: ${{ parameters.app }}
+        VERSION: ${{ parameters.version }}
+        ENV_NAME: ${{ parameters.environment }}
+        LINE: ${{ t.line }}
+        HOST: ${{ t.host }}
+        HEALTH_URL: ${{ parameters.healthUrl }}
+        HEALTH_ARGS: ${{ parameters.healthArgs }}
+        STRICT: ${{ parameters.failOnUnhealthy }}
